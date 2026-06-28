@@ -72,6 +72,14 @@ pub fn auto_renew_failed(env: &Env, stream_id: u64, sender: &Address, required: 
     );
 }
 
+/// Emitted when an auto-renew succeeds and a successor stream is created.
+pub fn stream_renewed(env: &Env, old_stream_id: u64, new_stream_id: u64) {
+    env.events().publish(
+        (Symbol::new(env, "StreamRenewed"), old_stream_id),
+        (new_stream_id,),
+    );
+}
+
 /// Emitted when the contract is initialized with a version.
 pub fn contract_deployed(env: &Env, version: &String, admin: &Address) {
     env.events().publish(

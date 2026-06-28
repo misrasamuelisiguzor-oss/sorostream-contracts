@@ -9,6 +9,8 @@ const MIN_DURATION_KEY: &str = "min_dur";
 const VERSION_KEY: &str = "version";
 const MAX_STREAMS_KEY: &str = "max_str";
 const STREAM_COUNT_KEY: &str = "str_cnt";
+const COOLDOWN_SECONDS_KEY: &str = "cooldown_secs";
+const BATCH_NONCE_KEY: &str = "batch_nonce";
 
 /// Stores the contract admin address.
 pub fn write_admin(env: &Env, admin: &Address) {
@@ -192,6 +194,25 @@ pub fn get_sender_stream_count(env: &Env, sender: &Address) -> u32 {
         .unwrap_or(0u32)
 }
 
+fn sender_batch_nonce_key(env: &Env, sender: &Address) -> (Symbol, Address) {
+    (Symbol::new(env, BATCH_NONCE_KEY), sender.clone())
+}
+
+/// Returns the next expected batch nonce for a sender.
+pub fn get_batch_nonce(env: &Env, sender: &Address) -> u64 {
+    env.storage()
+        .persistent()
+        .get(&sender_batch_nonce_key(env, sender))
+        .unwrap_or(0u64)
+}
+
+/// Increments the next expected batch nonce for a sender.
+pub fn increment_batch_nonce(env: &Env, sender: &Address) {
+    let key = sender_batch_nonce_key(env, sender);
+    let current: u64 = env.storage().persistent().get(&key).unwrap_or(0u64);
+    env.storage().persistent().set(&key, &(current + 1));
+}
+
 /// Returns all stream IDs for a sender by iterating over slots.
 pub fn get_ids_by_sender(env: &Env, sender: &Address) -> Vec<u64> {
     let cnt: u32 = env.storage().persistent().get(&sender_count_key(env, sender)).unwrap_or(0u32);
@@ -276,6 +297,21 @@ pub fn write_min_duration(env: &Env, duration: u64) {
     env.storage()
         .instance()
         .set(&Symbol::new(env, MIN_DURATION_KEY), &duration);
+}
+
+/// Gets the global cooldown in seconds between successive withdrawals from the same stream.
+pub fn get_cooldown_seconds(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&Symbol::new(env, COOLDOWN_SECONDS_KEY))
+        .unwrap_or(0u64)
+}
+
+/// Sets the global cooldown in seconds between successive withdrawals from the same stream.
+pub fn set_cooldown_seconds(env: &Env, seconds: u64) {
+    env.storage()
+        .instance()
+        .set(&Symbol::new(env, COOLDOWN_SECONDS_KEY), &seconds);
 }
 
 // --- Delegate helpers ---

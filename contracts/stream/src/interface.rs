@@ -340,16 +340,16 @@ pub trait SoroStreamInterface {
     /// Returns `StreamError::StreamNotFound` if no stream with this ID exists.
     fn is_participant(env: Env, stream_id: u64, address: Address) -> Result<bool, StreamError>;
 
-    /// Returns a paginated slice of streams created by a sender address.
+    /// Returns a paginated list of stream IDs created by a sender address.
     ///
     /// # Parameters
     /// * `sender` - The sender address to filter by.
     /// * `start` - Zero-based index into the sender's streams (capped at 20 per page).
-    /// * `limit` - Maximum number of streams to return.
+    /// * `limit` - Maximum number of stream IDs to return.
     ///
     /// # Returns
-    /// A vector of `Stream` structs created by the sender in the requested range.
-    fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<Stream>;
+    /// A vector of stream IDs created by the sender in the requested range.
+    fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<u64>;
 
     /// Returns a paginated slice of streams targeting a recipient address.
     ///
@@ -418,6 +418,7 @@ pub trait SoroStreamInterface {
         duration_seconds: u64,
         auto_renew: bool,
         lock_untils: Vec<u64>,
+        nonce: u64,
     ) -> Result<Vec<u64>, StreamError>;
 
     /// Withdraws from multiple streams in a single transaction.
@@ -443,6 +444,7 @@ pub trait SoroStreamInterface {
         env: Env,
         stream_ids: Vec<u64>,
         recipient: Address,
+        nonce: u64,
     ) -> Result<Vec<i128>, StreamError>;
 
     /// Cancels multiple streams in a single transaction.
@@ -463,7 +465,7 @@ pub trait SoroStreamInterface {
     /// * `StreamError::StreamNotActive` if any stream is not in Active status.
     /// * `StreamError::Overflow` if any intermediate calculation overflows.
     /// * `StreamError::BatchLengthMismatch` if `stream_ids` is empty or exceeds 20.
-    fn batch_cancel_stream(env: Env, stream_ids: Vec<u64>, sender: Address) -> Result<Vec<Result<(), StreamError>>, StreamError>;
+    fn batch_cancel_stream(env: Env, stream_ids: Vec<u64>, sender: Address, nonce: u64) -> Result<Vec<Result<(), StreamError>>, StreamError>;
 
     /// Sets the protocol fee in basis points (100 bps = 1%).
     ///
@@ -504,6 +506,27 @@ pub trait SoroStreamInterface {
     /// - `fee_bps` is the current fee in basis points
     /// - `treasury_address` is `Some(Address)` if configured, `None` otherwise
     fn get_protocol_fee_info(env: Env) -> (u32, Option<Address>);
+
+    /// Returns the next expected batch nonce for a sender.
+    fn get_nonce(env: Env, sender: Address) -> u64;
+
+    /// Sets the global cooldown in seconds between successive withdrawals from the same stream.
+    ///
+    /// Only the admin may call this function.
+    fn set_cooldown_seconds(env: Env, admin: Address, seconds: u64) -> Result<(), StreamError>;
+
+    /// Returns the current global cooldown in seconds between successive withdrawals.
+    fn get_cooldown_seconds(env: Env) -> u64;
+
+    /// Cancels auto-renew for an active stream.
+    ///
+    /// # Parameters
+    /// * `sender` - The sender address for the stream (must sign the transaction).
+    /// * `stream_id` - The stream to disable auto-renew on.
+    ///
+    /// # Returns
+    /// `Ok(())` when auto-renew has been disabled.
+    fn cancel_auto_renew(env: Env, sender: Address, stream_id: u64) -> Result<(), StreamError>;
 
     /// Returns aggregate contract statistics.
     ///

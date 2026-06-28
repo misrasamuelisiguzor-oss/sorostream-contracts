@@ -34,14 +34,14 @@ mod testnet_integration_tests;
 
 use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String, Vec, Symbol, IntoVal};
 use storage::{
-    check_admin, derive_stream_id, effective_sender_limit, get_global_stream_at,
-    get_global_stream_count, get_ids_by_recipient, get_ids_by_sender, get_protocol_fee,
-    get_sender_stream_count, get_treasury, index_by_recipient, index_by_sender,
-    index_global_stream, is_paused, load_stream, mark_nonce_used, nonce_used, read_admin,
-    read_min_duration, read_version, remove_stream, save_stream, set_max_streams_per_sender,
-    set_paused, set_protocol_fee, set_sender_limit, set_treasury, stream_exists,
-    unindex_by_recipient, unindex_by_sender, write_admin, write_min_duration, write_version,
-    set_delegate, get_delegate, remove_delegate,
+    check_admin, derive_stream_id, effective_sender_limit, get_batch_nonce, get_cooldown_seconds,
+    get_global_stream_at, get_global_stream_count, get_ids_by_recipient, get_ids_by_sender,
+    get_protocol_fee, get_sender_stream_count, get_treasury, index_by_recipient,
+    index_by_sender, index_global_stream, increment_batch_nonce, is_paused, load_stream,
+    mark_nonce_used, nonce_used, read_admin, read_min_duration, read_version, remove_stream,
+    save_stream, set_cooldown_seconds, set_max_streams_per_sender, set_paused, set_protocol_fee,
+    set_sender_limit, set_treasury, stream_exists, unindex_by_recipient, unindex_by_sender,
+    write_admin, write_min_duration, write_version, set_delegate, get_delegate, remove_delegate,
 };
 
 fn checked_flow_amount(flow_rate: i128, elapsed: u64) -> Result<i128, StreamError> {
@@ -244,6 +244,31 @@ impl SoroStreamContract {
     pub fn set_min_duration(env: Env, admin: Address, seconds: u64) {
         admin.require_auth();
         write_min_duration(&env, seconds);
+    }
+
+    pub fn set_cooldown_seconds(env: Env, admin: Address, seconds: u64) -> Result<(), StreamError> {
+        admin.require_auth();
+        set_cooldown_seconds(&env, seconds);
+        Ok(())
+    }
+
+    pub fn get_cooldown_seconds(env: Env) -> u64 {
+        get_cooldown_seconds(&env)
+    }
+
+    pub fn get_nonce(env: Env, sender: Address) -> u64 {
+        get_batch_nonce(&env, &sender)
+    }
+
+    pub fn cancel_auto_renew(env: Env, sender: Address, stream_id: u64) -> Result<(), StreamError> {
+        sender.require_auth();
+        let mut stream = load_stream(&env, stream_id).ok_or(StreamError::StreamNotFound)?;
+        if stream.sender != sender {
+            return Err(StreamError::NotSender);
+        }
+        stream.auto_renew = false;
+        save_stream(&env, &stream);
+        Ok(())
     }
 
     /// Allows the recipient to withdraw all tokens earned since last withdrawal.
@@ -701,16 +726,16 @@ impl SoroStreamContract {
     }
 
     /// Returns a paginated slice of streams created by a sender address.
-    pub fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<Stream> {
+    pub fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<u64> {
         let ids = get_ids_by_sender(&env, &sender);
         let cap = limit.min(20) as usize;
-        let mut streams = Vec::new(&env);
+        let mut result = Vec::new(&env);
         for i in (start as usize)..((start as usize).saturating_add(cap)).min(ids.len() as usize) {
-            if let Some(s) = load_stream(&env, ids.get(i as u32).unwrap()) {
-                streams.push_back(s);
+            if let Some(id) = ids.get(i as u32) {
+                result.push_back(id);
             }
         }
-        streams
+        result
     }
 
     /// Returns a paginated slice of streams targeting a recipient address.
@@ -819,11 +844,16 @@ impl SoroStreamContract {
         duration_seconds: u64,
         auto_renew: bool,
         lock_untils: Vec<u64>,
+        nonce: u64,
     ) -> Result<Vec<u64>, StreamError> {
         if is_paused(&env) {
             return Err(StreamError::ContractPaused);
         }
         sender.require_auth();
+
+        if get_batch_nonce(&env, &sender) != nonce {
+            return Err(StreamError::InvalidNonce);
+        }
 
         if recipients.len() != amounts.len() || recipients.len() != lock_untils.len() {
             return Err(StreamError::BatchLengthMismatch);
@@ -899,6 +929,7 @@ impl SoroStreamContract {
             );
         }
 
+        increment_batch_nonce(&env, &sender);
         Ok(stream_ids)
     }
 
@@ -907,12 +938,19 @@ impl SoroStreamContract {
         env: Env,
         stream_ids: Vec<u64>,
         recipient: Address,
+        nonce: u64,
     ) -> Result<Vec<i128>, StreamError> {
         if is_paused(&env) {
             return Err(StreamError::ContractPaused);
         }
         recipient.require_auth();
 
+        if get_batch_nonce(&env, &recipient) != nonce {
+            return Err(StreamError::InvalidNonce);
+        }
+        increment_batch_nonce(&env, &recipient);
+
+        let cooldown = get_cooldown_seconds(&env);
         let mut amounts = Vec::new(&env);
 
         for stream_id in stream_ids.iter() {
@@ -934,11 +972,15 @@ impl SoroStreamContract {
             if now < stream.lock_until {
                 return Err(StreamError::StreamLocked);
             }
+            if cooldown > 0 && now < stream.last_withdraw_time.saturating_add(cooldown) {
+                return Err(StreamError::WithdrawalCooldownActive);
+            }
 
             let effective_now = now.min(stream.end_time);
             let claimable = vesting_math::compute_earned(
                 stream.flow_rate, now, stream.end_time, stream.last_withdraw_time,
-            ).ok_or(StreamError::Overflow)?;
+            )
+            .ok_or(StreamError::Overflow)?;
 
             if claimable > 0 {
                 if stream.total_withdrawn
@@ -993,28 +1035,65 @@ impl SoroStreamContract {
             stream.last_withdraw_time = effective_now;
 
             if now >= stream.end_time {
-                // Dust: return any non-streamable deposit remainder to the sender.
                 let duration = stream.end_time - stream.start_time;
                 let dust = stream.deposit.saturating_sub(stream.flow_rate.saturating_mul(duration as i128));
 
                 if stream.auto_renew {
-                    // On renewal the full deposit is re-locked, absorbing any dust
-                    // into the next cycle — no separate dust refund needed.
-                    stream.sender.require_auth();
-                    token::Client::new(&env, &stream.token).transfer(
-                        &stream.sender,
-                        &env.current_contract_address(),
-                        &stream.deposit,
-                    );
-                    let new_end = stream
-                        .end_time
-                        .checked_add(duration)
-                        .ok_or(StreamError::Overflow)?;
-                    stream.start_time = stream.end_time;
-                    stream.end_time = new_end;
-                    stream.last_withdraw_time = stream.start_time;
-                    stream.total_withdrawn = 0;
-                    save_stream(&env, &stream);
+                    let token_client = token::Client::new(&env, &stream.token);
+                    let sender_balance = token_client.balance(&stream.sender);
+                    if sender_balance < stream.deposit {
+                        events::auto_renew_failed(&env, stream_id, &stream.sender, stream.deposit);
+                        if dust > 0 {
+                            token_client.transfer(
+                                &env.current_contract_address(),
+                                &stream.sender,
+                                &dust,
+                            );
+                        }
+                        stream.status = StreamStatus::Completed;
+                        events::stream_completed(&env, stream_id);
+                        save_stream(&env, &stream);
+                    } else {
+                        let old_id = stream.id;
+                        stream.sender.require_auth();
+                        token_client.transfer(
+                            &stream.sender,
+                            &env.current_contract_address(),
+                            &stream.deposit,
+                        );
+                        stream.status = StreamStatus::Completed;
+                        save_stream(&env, &stream);
+
+                        let new_start = stream.end_time;
+                        let new_end = stream
+                            .end_time
+                            .checked_add(duration)
+                            .ok_or(StreamError::Overflow)?;
+                        let new_stream_id = derive_stream_id(&env, &stream.sender, &stream.recipient, new_start, stream.id);
+
+                        let new_stream = Stream {
+                            id: new_stream_id,
+                            sender: stream.sender.clone(),
+                            recipient: stream.recipient.clone(),
+                            token: stream.token.clone(),
+                            deposit: stream.deposit,
+                            flow_rate: stream.flow_rate,
+                            start_time: new_start,
+                            cliff_time: new_start,
+                            lock_until: stream.lock_until,
+                            end_time: new_end,
+                            last_withdraw_time: new_start,
+                            status: StreamStatus::Active,
+                            auto_renew: stream.auto_renew,
+                            last_pause_time: 0,
+                            total_withdrawn: 0,
+                        };
+                        save_stream(&env, &new_stream);
+                        index_by_sender(&env, &new_stream.sender, new_stream_id);
+                        index_by_recipient(&env, &new_stream.recipient, new_stream_id);
+                        index_global_stream(&env, new_stream_id);
+                        events::stream_renewed(&env, old_id, new_stream_id);
+                    }
                 } else {
                     if dust > 0 {
                         token::Client::new(&env, &stream.token).transfer(
@@ -1044,7 +1123,15 @@ impl SoroStreamContract {
         env: Env,
         stream_ids: Vec<u64>,
         sender: Address,
+        nonce: u64,
     ) -> Result<Vec<Result<(), StreamError>>, StreamError> {
+        sender.require_auth();
+
+        if get_batch_nonce(&env, &sender) != nonce {
+            return Err(StreamError::InvalidNonce);
+        }
+        increment_batch_nonce(&env, &sender);
+
         sender.require_auth();
 
         if stream_ids.is_empty() || stream_ids.len() > 20 {
@@ -1289,7 +1376,7 @@ impl SoroStreamInterface for SoroStreamContract {
         Self::is_participant(env, stream_id, address)
     }
 
-    fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<Stream> {
+    fn get_streams_by_sender(env: Env, sender: Address, start: u32, limit: u32) -> Vec<u64> {
         Self::get_streams_by_sender(env, sender, start, limit)
     }
 
@@ -1319,6 +1406,7 @@ impl SoroStreamInterface for SoroStreamContract {
         duration_seconds: u64,
         auto_renew: bool,
         lock_untils: Vec<u64>,
+        nonce: u64,
     ) -> Result<Vec<u64>, StreamError> {
         Self::batch_create_stream(
             env,
@@ -1329,6 +1417,7 @@ impl SoroStreamInterface for SoroStreamContract {
             duration_seconds,
             auto_renew,
             lock_untils,
+            nonce,
         )
     }
 
@@ -1336,12 +1425,18 @@ impl SoroStreamInterface for SoroStreamContract {
         env: Env,
         stream_ids: Vec<u64>,
         recipient: Address,
+        nonce: u64,
     ) -> Result<Vec<i128>, StreamError> {
-        Self::batch_withdraw(env, stream_ids, recipient)
+        Self::batch_withdraw(env, stream_ids, recipient, nonce)
     }
 
-    fn batch_cancel_stream(env: Env, stream_ids: Vec<u64>, sender: Address) -> Result<Vec<Result<(), StreamError>>, StreamError> {
-        Self::batch_cancel_stream(env, stream_ids, sender)
+    fn batch_cancel_stream(
+        env: Env,
+        stream_ids: Vec<u64>,
+        sender: Address,
+        nonce: u64,
+    ) -> Result<Vec<Result<(), StreamError>>, StreamError> {
+        Self::batch_cancel_stream(env, stream_ids, sender, nonce)
     }
 
     fn set_protocol_fee(env: Env, fee_bps: u32) -> Result<(), StreamError> {
